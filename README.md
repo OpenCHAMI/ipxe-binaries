@@ -55,6 +55,34 @@ To build with a different iPXE version:
 $ IPXE_VERSION=v2.0.0 hydrun -o debian:bookworm -e "-e IPXE_VERSION=${IPXE_VERSION}" -i ./Hydrunfile c
 ```
 
+### Embedding a private CA (internal HTTPS boot)
+
+By default the binaries trust no additional certificates, so HTTPS boot works
+only against servers whose certificates chain to a public root. Many on-prem
+deployments serve the boot artifacts (kernel/initrd/rootfs on an internal
+MinIO/registry/boot endpoint) over HTTPS with a **private CA**. To let iPXE
+verify those endpoints, embed the CA at build time with the optional
+`IPXE_TRUST_CA` environment variable — a comma-separated list of PEM file paths
+reachable inside the build environment:
+
+```shell
+# Single private CA
+$ IPXE_TRUST_CA=/work/ca.crt \
+    hydrun -o debian:bookworm -e "-e IPXE_TRUST_CA=/work/ca.crt" -i ./Hydrunfile c
+
+# Multiple CAs (e.g. a cluster CA plus a prebuilt-image host CA)
+$ IPXE_TRUST_CA=/work/cluster-ca.crt,/work/images-host-ca.crt \
+    hydrun -o debian:bookworm -e "-e IPXE_TRUST_CA=/work/cluster-ca.crt,/work/images-host-ca.crt" -i ./Hydrunfile c
+```
+
+When `IPXE_TRUST_CA` is set, the build passes `CERT=`/`TRUST=` to make (so iPXE
+validates server chains against the given root(s)) and disables the
+`ca.ipxe.org` cross-signed-certificate fetch (`CROSSCERT`) so verification
+works directly and in air-gapped networks. When `IPXE_TRUST_CA` is **unset**
+(the default), the build is byte-for-byte identical to the standard public
+build. See [iPXE: Cryptography](https://ipxe.org/crypto) for details on
+`CERT`/`TRUST`.
+
 ## Acknowledgements
 
 - [ipxe/ipxe](https://github.com/ipxe/ipxe) provides the sources that the binaries are built from.

@@ -29,9 +29,31 @@ if [ "$1" = "c" ]; then
     # Add the embedded script
     cp ../../config/init.ipxe .
 
+    # Optional: embed one or more TLS trust anchors so iPXE can verify internal
+    # HTTPS boot servers that present certificates signed by a private CA (the
+    # common on-prem case: an internal MinIO/registry/boot endpoint not chaining
+    # to a public root). Opt-in and backward compatible: set IPXE_TRUST_CA to a
+    # comma-separated list of PEM file paths reachable inside the build
+    # environment. When it is unset (the default), the build is identical to the
+    # standard public build — no embedded CA, no config change.
+    #   https://ipxe.org/crypto
+    IPXE_TRUST_CA="${IPXE_TRUST_CA:-}"
+    TRUST_ARGS=()
+    if [ -n "${IPXE_TRUST_CA}" ]; then
+        echo "Embedding TLS trust anchor(s): ${IPXE_TRUST_CA}"
+        # Pin verification to the embedded CA(s): disable the ca.ipxe.org
+        # cross-signed-certificate fetch so a private-CA chain validates directly
+        # and works in air-gapped / isolated provisioning networks.
+        sed -i -e 's|^#define\s\+CROSSCERT.*|/* CROSSCERT disabled: private CA embedded via IPXE_TRUST_CA */|g' config/general.h || true
+        # CERT makes the certs available to the build; TRUST marks them as the
+        # root(s) iPXE validates server chains against. iPXE accepts a
+        # comma-separated list for both.
+        TRUST_ARGS=(CERT="${IPXE_TRUST_CA}" TRUST="${IPXE_TRUST_CA}")
+    fi
+
     # Configure make
     EMBEDDED_MAKE() {
-        make EMBED="init.ipxe" -j"$(nproc)" "$@"
+        make EMBED="init.ipxe" "${TRUST_ARGS[@]}" -j"$(nproc)" "$@"
     }
 
     # Configure ccache
