@@ -126,7 +126,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    needs: build-linux
+    needs: [build-linux, build-trust-ca]
 
     steps:
       - name: Checkout

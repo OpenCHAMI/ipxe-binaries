@@ -47,6 +47,15 @@ if [ "$1" = "c" ]; then
                 echo "IPXE_TRUST_CA: ${ca} is not a valid PEM certificate" >&2
                 exit 1
             fi
+            # iPXE trusts any configured fingerprint as a root without checking
+            # the CA constraint, so reject non-CA certificates such as server
+            # leaf certificates. keyCertSign is not required, since valid root
+            # CAs may omit the key usage extension.
+            if ! openssl x509 -in "${ca}" -noout -ext basicConstraints |
+                    grep -qE '^[[:space:]]*CA:TRUE([[:space:],]|$)'; then
+                echo "IPXE_TRUST_CA: ${ca} must be a CA certificate (have basicConstraints CA:TRUE)" >&2
+                exit 1
+            fi
             TRUST_CA_FILES+=("$(readlink -f "${ca}")")
         done
         TRUST_CA_LIST="$(IFS=','; echo "${TRUST_CA_FILES[*]}")"
@@ -67,11 +76,13 @@ if [ "$1" = "c" ]; then
 
     TRUST_ARGS=()
     if [ -n "${TRUST_CA_LIST}" ]; then
-        # Disable cross-signed certificate downloads from ca.ipxe.org. CROSSCERT
-        # is defined in config/crypto.h and is referenced unconditionally by
-        # net/validator.c, so keep it defined but empty: an empty value makes
-        # the validator skip the download. Fail if the definition is not found
-        # exactly once or the replacement does not take effect.
+        # Set the compiled-in ca.ipxe.org cross-certificate fallback to empty.
+        # CROSSCERT is defined in config/crypto.h and is referenced
+        # unconditionally by net/validator.c, so keep it defined. This only
+        # changes the default: an administrator may still explicitly configure
+        # the iPXE crosscert setting (for example via DHCP), such as to use an
+        # internal certificate-chain mirror. Fail if the definition is not
+        # found exactly once or the replacement does not take effect.
         count="$(grep -cE '^#define[[:space:]]+CROSSCERT[[:space:]]' config/crypto.h || true)"
         if [ "${count}" != "1" ]; then
             echo "Expected exactly one CROSSCERT definition in config/crypto.h, found ${count}" >&2
