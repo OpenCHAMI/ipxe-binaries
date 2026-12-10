@@ -11,11 +11,47 @@ if [ "$1" = "c" ]; then
     # Configure Git
     git config --global --add safe.directory '*'
 
-    # iPXE version to build — override via IPXE_VERSION env var if needed.
+    # iPXE version to build - override via IPXE_VERSION env var if needed.
     # v2.0.0 includes critical Broadcom NetXtreme-E (BCM57508) error-recovery fix
     # and UEFI Secure Boot support.  See https://github.com/ipxe/ipxe/releases/tag/v2.0.0
     IPXE_VERSION="${IPXE_VERSION:-v2.0.0}"
     echo "Building iPXE from tag/ref: ${IPXE_VERSION}"
+
+    # Optional: embed private CA trust anchors (see "Embedding a private CA" in
+    # README.md). IPXE_TRUST_CA is a comma-separated list of PEM files, each
+    # holding exactly one CA certificate. Relative paths are resolved against
+    # the repository root (hydrun mounts it at /data). When IPXE_TRUST_CA is
+    # unset, none of the trust-related steps below run.
+    IPXE_TRUST_CA="${IPXE_TRUST_CA:-}"
+    TRUST_CA_LIST=""
+    if [ -n "${IPXE_TRUST_CA}" ]; then
+        # The iPXE build computes trust anchor fingerprints with openssl.
+        apt install -y openssl
+
+        TRUST_CA_FILES=()
+        IFS=',' read -r -a TRUST_CA_INPUT <<< "${IPXE_TRUST_CA}"
+        for ca in "${TRUST_CA_INPUT[@]}"; do
+            if [ ! -f "${ca}" ]; then
+                echo "IPXE_TRUST_CA: file not found: ${ca}" >&2
+                exit 1
+            fi
+            # iPXE derives each TRUST fingerprint from the first certificate in
+            # a file, so additional certificates in a bundle would be silently
+            # ignored. Require one certificate per file instead.
+            count="$(grep -c -- '-----BEGIN CERTIFICATE-----' "${ca}" || true)"
+            if [ "${count}" != "1" ]; then
+                echo "IPXE_TRUST_CA: ${ca} must contain exactly one certificate (found ${count})" >&2
+                exit 1
+            fi
+            if ! openssl x509 -in "${ca}" -noout; then
+                echo "IPXE_TRUST_CA: ${ca} is not a valid PEM certificate" >&2
+                exit 1
+            fi
+            TRUST_CA_FILES+=("$(readlink -f "${ca}")")
+        done
+        TRUST_CA_LIST="$(IFS=','; echo "${TRUST_CA_FILES[*]}")"
+        echo "Embedding TLS trust anchor(s): ${TRUST_CA_LIST}"
+    fi
 
     # Get iPXE source at the pinned version
     rm -rf ipxe
@@ -29,26 +65,27 @@ if [ "$1" = "c" ]; then
     # Add the embedded script
     cp ../../config/init.ipxe .
 
-    # Optional: embed one or more TLS trust anchors so iPXE can verify internal
-    # HTTPS boot servers that present certificates signed by a private CA (the
-    # common on-prem case: an internal MinIO/registry/boot endpoint not chaining
-    # to a public root). Opt-in and backward compatible: set IPXE_TRUST_CA to a
-    # comma-separated list of PEM file paths reachable inside the build
-    # environment. When it is unset (the default), the build is identical to the
-    # standard public build — no embedded CA, no config change.
-    #   https://ipxe.org/crypto
-    IPXE_TRUST_CA="${IPXE_TRUST_CA:-}"
     TRUST_ARGS=()
-    if [ -n "${IPXE_TRUST_CA}" ]; then
-        echo "Embedding TLS trust anchor(s): ${IPXE_TRUST_CA}"
-        # Pin verification to the embedded CA(s): disable the ca.ipxe.org
-        # cross-signed-certificate fetch so a private-CA chain validates directly
-        # and works in air-gapped / isolated provisioning networks.
-        sed -i -e 's|^#define\s\+CROSSCERT.*|/* CROSSCERT disabled: private CA embedded via IPXE_TRUST_CA */|g' config/general.h || true
-        # CERT makes the certs available to the build; TRUST marks them as the
-        # root(s) iPXE validates server chains against. iPXE accepts a
-        # comma-separated list for both.
-        TRUST_ARGS=(CERT="${IPXE_TRUST_CA}" TRUST="${IPXE_TRUST_CA}")
+    if [ -n "${TRUST_CA_LIST}" ]; then
+        # Disable cross-signed certificate downloads from ca.ipxe.org. CROSSCERT
+        # is defined in config/crypto.h and is referenced unconditionally by
+        # net/validator.c, so keep it defined but empty: an empty value makes
+        # the validator skip the download. Fail if the definition is not found
+        # exactly once or the replacement does not take effect.
+        count="$(grep -cE '^#define[[:space:]]+CROSSCERT[[:space:]]' config/crypto.h || true)"
+        if [ "${count}" != "1" ]; then
+            echo "Expected exactly one CROSSCERT definition in config/crypto.h, found ${count}" >&2
+            exit 1
+        fi
+        sed -i -E 's|^#define[[:space:]]+CROSSCERT[[:space:]].*$|#define CROSSCERT ""|' config/crypto.h
+        if ! grep -qxF '#define CROSSCERT ""' config/crypto.h; then
+            echo "Failed to disable CROSSCERT in config/crypto.h" >&2
+            exit 1
+        fi
+
+        # CERT embeds the certificates; TRUST replaces the built-in iPXE root
+        # with these certificates as the only trusted roots.
+        TRUST_ARGS=(CERT="${TRUST_CA_LIST}" TRUST="${TRUST_CA_LIST}")
     fi
 
     # Configure make
@@ -63,7 +100,7 @@ if [ "$1" = "c" ]; then
     # Get ccache stats
     ccache -s
 
-    # Build — includes snponly.efi for UEFI environments (Broadcom BCM57508 etc.)
+    # Build - includes snponly.efi for UEFI environments (Broadcom BCM57508 etc.)
     EMBEDDED_MAKE CROSS_COMPILE="ccache " bin-i386-pcbios/ipxe.kpxe
     EMBEDDED_MAKE CROSS_COMPILE="ccache " bin-i386-efi/ipxe.efi
     EMBEDDED_MAKE CROSS_COMPILE="ccache " bin-x86_64-efi/ipxe.efi
@@ -72,6 +109,46 @@ if [ "$1" = "c" ]; then
     EMBEDDED_MAKE CROSS_COMPILE="ccache arm-linux-gnueabi-" ARCH=arm32 bin-arm32-efi/snp.efi
     EMBEDDED_MAKE CROSS_COMPILE="ccache aarch64-linux-gnu-" ARCH=arm64 bin-arm64-efi/snp.efi
     EMBEDDED_MAKE CROSS_COMPILE="ccache aarch64-linux-gnu-" ARCH=arm64 bin-arm64-efi/snponly.efi
+
+    # Verify the trust configuration took effect in the built binaries.
+    if [ -n "${TRUST_CA_LIST}" ]; then
+        # SHA-256 fingerprint of the built-in iPXE root CA, from
+        # src/crypto/rootcert.c. TRUST must have replaced it.
+        IPXE_ROOT_FP="9faf717b7f8ca2f93c256c79f8ac5591895d66d1ff3bee6397a70d29c65eed1a"
+        TRUST_FPS=()
+        for ca in "${TRUST_CA_FILES[@]}"; do
+            TRUST_FPS+=("$(openssl x509 -in "${ca}" -noout -sha256 -fingerprint | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')")
+        done
+
+        # Every target must have been built with the requested TRUST list.
+        for dir in bin-i386-pcbios bin-i386-efi bin-x86_64-efi bin-x86_64-pcbios bin-arm32-efi bin-arm64-efi; do
+            if ! grep -qF "${TRUST_CA_LIST}" "${dir}/.trusted.list"; then
+                echo "${dir} was not built with TRUST=${TRUST_CA_LIST}" >&2
+                exit 1
+            fi
+        done
+
+        # EFI binaries are not compressed, so check their contents directly.
+        for bin in bin-i386-efi/ipxe.efi bin-x86_64-efi/ipxe.efi bin-x86_64-efi/snponly.efi \
+                   bin-arm32-efi/snp.efi bin-arm64-efi/snp.efi bin-arm64-efi/snponly.efi; do
+            hex="$(od -An -v -tx1 "${bin}" | tr -d ' \n')"
+            for fp in "${TRUST_FPS[@]}"; do
+                if [[ "${hex}" != *"${fp}"* ]]; then
+                    echo "${bin}: trust anchor fingerprint ${fp} not embedded" >&2
+                    exit 1
+                fi
+            done
+            if [[ "${hex}" == *"${IPXE_ROOT_FP}"* ]]; then
+                echo "${bin}: built-in iPXE root CA is still trusted" >&2
+                exit 1
+            fi
+            if grep -qa 'ca.ipxe.org' "${bin}"; then
+                echo "${bin}: cross-signed certificate source is still enabled" >&2
+                exit 1
+            fi
+        done
+        echo "Verified trust anchors in all EFI targets: ${TRUST_CA_LIST}"
+    fi
 
     # Stage into temporary directory
     mkdir -p /tmp/out
