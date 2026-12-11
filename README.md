@@ -55,6 +55,64 @@ To build with a different iPXE version:
 $ IPXE_VERSION=v2.0.0 hydrun -o debian:bookworm -e "-e IPXE_VERSION=${IPXE_VERSION}" -i ./Hydrunfile c
 ```
 
+### Embedding a private CA (internal HTTPS boot)
+
+The standard binaries trust only the iPXE root CA, which validates public
+endpoints through cross-signed certificates downloaded from `ca.ipxe.org`.
+Deployments that serve boot artifacts over HTTPS with a private CA can instead
+embed their own CA certificate(s) at build time with the optional
+`IPXE_TRUST_CA` environment variable: a comma-separated list of PEM files, each
+containing exactly one CA certificate. Relative paths are resolved against the
+repository root, which hydrun mounts at `/data` inside the build container.
+
+```shell
+# Single private CA
+$ cp /path/to/my-root-ca.crt .
+$ hydrun -o debian:bookworm -e "-e IPXE_TRUST_CA=my-root-ca.crt" ./Hydrunfile c
+
+# Multiple CAs
+$ hydrun -o debian:bookworm -e "-e IPXE_TRUST_CA=site-a-ca.crt,site-b-ca.crt" ./Hydrunfile c
+```
+
+When `IPXE_TRUST_CA` is set, the build:
+
+- passes the files to make as both `CERT=` and `TRUST=`;
+- sets `CROSSCERT` to an empty string in `config/crypto.h`, which sets the
+  compiled-in `ca.ipxe.org` cross-certificate fallback to empty;
+- fails if an input file is missing, is not a single PEM certificate, is not a
+  CA certificate (`basicConstraints` `CA:TRUE`), or if the built EFI binaries
+  do not contain the requested trust anchors.
+
+Server leaf certificates are rejected: iPXE treats any configured fingerprint
+as a root without checking the CA constraint, so only CA certificates are
+accepted as trust anchors.
+
+When `IPXE_TRUST_CA` is unset (the default), none of these steps run and the
+build is unchanged.
+
+#### Tradeoffs
+
+Opting in changes what the resulting binaries will trust:
+
+- **The built-in iPXE root CA is replaced, not extended.** iPXE uses its own
+  root only when no `TRUST` list is given at build time (see
+  `src/crypto/rootcert.c`). Binaries built with `IPXE_TRUST_CA` trust only the
+  listed CAs, so they can no longer validate endpoints that rely on the iPXE
+  root and the cross-signed certificate flow, such as public HTTPS servers.
+  There is no option to append to the iPXE root.
+- **The compiled-in cross-certificate fallback is empty.** By default, every
+  server chain must be completed from the certificates the server presents
+  plus the embedded certificates. An administrator may still explicitly
+  configure the iPXE `crosscert` setting (for example via DHCP) to use an
+  internal certificate-chain mirror; that runtime setting takes
+  precedence over the compiled-in default (see `src/net/validator.c`).
+- **The trusted roots cannot be overridden at runtime.** Because `TRUST` is set
+  at build time, iPXE disables runtime overrides through the `trust` setting
+  (for example, from DHCP).
+
+See [iPXE: Cryptography](https://ipxe.org/crypto) for details on `CERT` and
+`TRUST`.
+
 ## Acknowledgements
 
 - [ipxe/ipxe](https://github.com/ipxe/ipxe) provides the sources that the binaries are built from.
