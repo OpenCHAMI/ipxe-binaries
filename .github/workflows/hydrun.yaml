@@ -75,11 +75,58 @@ jobs:
         with:
           path: ${{ matrix.target.dst }}
 
+  # Regression check for IPXE_TRUST_CA. Builds with a throwaway CA and verifies
+  # the output independently of the Hydrunfile's own assertions. The output is
+  # not uploaded, so test-CA binaries never reach a release.
+  build-trust-ca:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /tmp/ccache
+          key: cache-ccache-c.ipxe
+      - name: Set up hydrun
+        run: |
+          curl -L -o /tmp/hydrun "https://github.com/pojntfx/hydrun/releases/latest/download/hydrun.linux-$(uname -m)"
+          sudo install /tmp/hydrun /usr/local/bin
+      - name: Generate throwaway test CA
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj "/CN=ipxe-binaries CI test CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -keyout /tmp/ci-test-ca.key -out ci-test-ca.crt
+      - name: Build with IPXE_TRUST_CA
+        env:
+          IPXE_VERSION: ${{ inputs.ipxe_version }}
+        run: hydrun -o debian:bookworm -e "-v /tmp/ccache:/root/.cache/ccache -e IPXE_VERSION=${IPXE_VERSION} -e IPXE_TRUST_CA=ci-test-ca.crt" "./Hydrunfile c"
+      - name: Verify embedded trust anchor
+        run: |
+          set -euo pipefail
+          sudo chown -R "$USER" .
+          mkdir -p /tmp/trust-out
+          tar -xzf out/ipxe.tar.gz -C /tmp/trust-out
+          fp="$(openssl x509 -in ci-test-ca.crt -noout -sha256 -fingerprint | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')"
+          ipxe_root_fp="9faf717b7f8ca2f93c256c79f8ac5591895d66d1ff3bee6397a70d29c65eed1a"
+          for bin in ipxe-i386.efi ipxe-x86_64.efi snponly-x86_64.efi ipxe-arm32.efi ipxe-arm64.efi snponly-arm64.efi; do
+            hex="$(od -An -v -tx1 "/tmp/trust-out/${bin}" | tr -d ' \n')"
+            [[ "${hex}" == *"${fp}"* ]] || { echo "${bin}: test CA not embedded"; exit 1; }
+            [[ "${hex}" != *"${ipxe_root_fp}"* ]] || { echo "${bin}: iPXE root CA still trusted"; exit 1; }
+            ! grep -qa 'ca.ipxe.org' "/tmp/trust-out/${bin}" || { echo "${bin}: CROSSCERT still enabled"; exit 1; }
+            echo "${bin}: OK"
+          done
+
   publish-linux:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    needs: build-linux
+    needs: [build-linux, build-trust-ca]
 
     steps:
       - name: Checkout
