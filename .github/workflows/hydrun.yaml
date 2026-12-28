@@ -122,11 +122,120 @@ jobs:
             echo "${bin}: OK"
           done
 
+  # Regression check for IPXE_TRUST_PIN together with IPXE_TRUST_CA. Builds with
+  # a throwaway CA and a throwaway server certificate issued by a second,
+  # untrusted CA, and verifies independently that both fingerprints (and not
+  # the untrusted issuer) are embedded. The output is not uploaded.
+  build-trust-pin:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /tmp/ccache
+          key: cache-ccache-c.ipxe
+      - name: Set up hydrun
+        run: |
+          curl -L -o /tmp/hydrun "https://github.com/pojntfx/hydrun/releases/latest/download/hydrun.linux-$(uname -m)"
+          sudo install /tmp/hydrun /usr/local/bin
+      - name: Generate throwaway test CA and pinned server certificate
+        run: |
+          set -euo pipefail
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj "/CN=ipxe-binaries CI test CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -keyout /tmp/ci-test-ca.key -out ci-test-ca.crt
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj "/CN=ipxe-binaries CI untrusted issuer" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -keyout /tmp/ci-untrusted-ca.key -out /tmp/ci-untrusted-ca.crt
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=boot.example" \
+            -keyout /tmp/ci-pin.key -out /tmp/ci-pin.csr
+          printf 'basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:boot.example\n' > /tmp/ci-pin.ext
+          openssl x509 -req -in /tmp/ci-pin.csr -CA /tmp/ci-untrusted-ca.crt \
+            -CAkey /tmp/ci-untrusted-ca.key -CAcreateserial -days 1 -sha256 \
+            -extfile /tmp/ci-pin.ext -out ci-test-pin.crt
+      - name: Build with IPXE_TRUST_CA and IPXE_TRUST_PIN
+        env:
+          IPXE_VERSION: ${{ inputs.ipxe_version }}
+        run: hydrun -o debian:bookworm -e "-v /tmp/ccache:/root/.cache/ccache -e IPXE_VERSION=${IPXE_VERSION} -e IPXE_TRUST_CA=ci-test-ca.crt -e IPXE_TRUST_PIN=ci-test-pin.crt" "./Hydrunfile c"
+      - name: Verify embedded trust anchor and pin
+        run: |
+          set -euo pipefail
+          sudo chown -R "$USER" .
+          mkdir -p /tmp/trust-out
+          tar -xzf out/ipxe.tar.gz -C /tmp/trust-out
+          fp() { openssl x509 -in "$1" -noout -sha256 -fingerprint | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f'; }
+          ca_fp="$(fp ci-test-ca.crt)"
+          pin_fp="$(fp ci-test-pin.crt)"
+          untrusted_fp="$(fp /tmp/ci-untrusted-ca.crt)"
+          ipxe_root_fp="9faf717b7f8ca2f93c256c79f8ac5591895d66d1ff3bee6397a70d29c65eed1a"
+          for bin in ipxe-i386.efi ipxe-x86_64.efi snponly-x86_64.efi ipxe-arm32.efi ipxe-arm64.efi snponly-arm64.efi; do
+            hex="$(od -An -v -tx1 "/tmp/trust-out/${bin}" | tr -d ' \n')"
+            [[ "${hex}" == *"${ca_fp}"* ]] || { echo "${bin}: test CA not embedded"; exit 1; }
+            [[ "${hex}" == *"${pin_fp}"* ]] || { echo "${bin}: pinned certificate not embedded"; exit 1; }
+            [[ "${hex}" != *"${untrusted_fp}"* ]] || { echo "${bin}: issuer of the pin is trusted"; exit 1; }
+            [[ "${hex}" != *"${ipxe_root_fp}"* ]] || { echo "${bin}: iPXE root CA still trusted"; exit 1; }
+            ! grep -qa 'ca.ipxe.org' "/tmp/trust-out/${bin}" || { echo "${bin}: CROSSCERT still enabled"; exit 1; }
+            echo "${bin}: OK"
+          done
+
+  # Invalid trust inputs must stop the build before iPXE is fetched or built.
+  trust-input-validation:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up hydrun
+        run: |
+          curl -L -o /tmp/hydrun "https://github.com/pojntfx/hydrun/releases/latest/download/hydrun.linux-$(uname -m)"
+          sudo install /tmp/hydrun /usr/local/bin
+      - name: Generate test certificates
+        run: |
+          set -euo pipefail
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=ci ca" \
+            -addext "basicConstraints=critical,CA:TRUE" -keyout /tmp/ca.key -out ci-ca.crt
+          leaf() {
+            openssl req -newkey rsa:2048 -nodes -subj "/CN=$1" -keyout "/tmp/$1.key" -out "/tmp/$1.csr"
+            printf '%b' "$2" > "/tmp/$1.ext"
+            openssl x509 -req -in "/tmp/$1.csr" -CA ci-ca.crt -CAkey /tmp/ca.key -CAcreateserial \
+              $3 -sha256 -extfile "/tmp/$1.ext" -out "ci-$1.crt"
+          }
+          leaf leaf 'basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n' "-days 1"
+          leaf client 'extendedKeyUsage=clientAuth\n' "-days 1"
+          cat ci-ca.crt ci-leaf.crt > ci-bundle.crt
+      - name: Reject invalid IPXE_TRUST_CA / IPXE_TRUST_PIN inputs
+        run: |
+          set -uo pipefail
+          check() {
+            local env="$1" expected="$2" out
+            out="$(hydrun -o debian:bookworm -e "${env}" "./Hydrunfile c" 2>&1)" && {
+              echo "accepted: ${env}"; exit 1; }
+            grep -qF -- "${expected}" <<< "${out}" || { echo "${env}: missing '${expected}'"; echo "${out}" | tail -20; exit 1; }
+            ! grep -q "Cloning into 'ipxe'" <<< "${out}" || { echo "${env}: iPXE was fetched"; exit 1; }
+            echo "rejected as expected: ${env}"
+          }
+          check "-e IPXE_TRUST_CA=ci-leaf.crt" "must be a CA certificate"
+          check "-e IPXE_TRUST_PIN=ci-ca.crt" "use IPXE_TRUST_CA for CA certificates"
+          check "-e IPXE_TRUST_PIN=ci-client.crt" "not valid for TLS server authentication"
+          check "-e IPXE_TRUST_PIN=ci-bundle.crt" "must contain exactly one certificate"
+          check "-e IPXE_TRUST_PIN=missing.crt" "file not found"
+          check "-e IPXE_TRUST_PIN=ci-leaf.crt,ci-leaf.crt" "listed more than once"
+
   publish-linux:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    needs: [build-linux, build-trust-ca]
+    needs: [build-linux, build-trust-ca, build-trust-pin, trust-input-validation]
 
     steps:
       - name: Checkout

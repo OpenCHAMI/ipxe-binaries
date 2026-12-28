@@ -17,49 +17,109 @@ if [ "$1" = "c" ]; then
     IPXE_VERSION="${IPXE_VERSION:-v2.0.0}"
     echo "Building iPXE from tag/ref: ${IPXE_VERSION}"
 
-    # Optional: embed private CA trust anchors (see "Embedding a private CA" in
-    # README.md). IPXE_TRUST_CA is a comma-separated list of PEM files, each
-    # holding exactly one CA certificate. Relative paths are resolved against
-    # the repository root (hydrun mounts it at /data). When IPXE_TRUST_CA is
-    # unset, none of the trust-related steps below run.
+    # Optional: embed private trust anchors (see "Embedding a private CA" and
+    # "Pinning a server certificate" in README.md). Both variables are
+    # comma-separated lists of PEM files, each holding exactly one certificate.
+    # Relative paths are resolved against the repository root (hydrun mounts it
+    # at /data). When both are unset, none of the trust-related steps below run.
+    #
+    #   IPXE_TRUST_CA    CA certificates (basicConstraints CA:TRUE). Every
+    #                    server certificate they issue is trusted.
+    #   IPXE_TRUST_PIN   Server (leaf) certificates trusted only as themselves,
+    #                    for servers whose CA must not be trusted for anything
+    #                    else. A pinned certificate cannot issue certificates:
+    #                    iPXE accepts an issuer only with CA:TRUE, and still
+    #                    checks the pin's validity period and the server name.
     IPXE_TRUST_CA="${IPXE_TRUST_CA:-}"
-    TRUST_CA_LIST=""
-    if [ -n "${IPXE_TRUST_CA}" ]; then
+    IPXE_TRUST_PIN="${IPXE_TRUST_PIN:-}"
+    TRUST_CA_FILES=()
+    TRUST_PIN_FILES=()
+    TRUST_FILES=()
+    TRUST_LIST=""
+
+    # Validate one trust input file and print its absolute path.
+    # Arguments: variable name, file, kind (ca | pin).
+    validate_trust_file() {
+        local var="$1" file="$2" kind="$3" count basic eku
+        if [ ! -f "${file}" ]; then
+            echo "${var}: file not found: ${file}" >&2
+            return 1
+        fi
+        # iPXE derives each TRUST fingerprint from the first certificate in
+        # a file, so additional certificates in a bundle would be silently
+        # ignored. Require one certificate per file instead.
+        count="$(grep -c -- '-----BEGIN CERTIFICATE-----' "${file}" || true)"
+        if [ "${count}" != "1" ]; then
+            echo "${var}: ${file} must contain exactly one certificate (found ${count})" >&2
+            return 1
+        fi
+        if ! openssl x509 -in "${file}" -noout; then
+            echo "${var}: ${file} is not a valid PEM certificate" >&2
+            return 1
+        fi
+        basic="$(openssl x509 -in "${file}" -noout -ext basicConstraints 2>/dev/null || true)"
+        if [ "${kind}" = "ca" ]; then
+            # iPXE trusts any configured fingerprint as a root without checking
+            # the CA constraint, so reject non-CA certificates here: a server
+            # certificate must be pinned explicitly with IPXE_TRUST_PIN.
+            # keyCertSign is not required, since valid root CAs may omit the
+            # key usage extension.
+            if ! grep -qE '^[[:space:]]*CA:TRUE([[:space:],]|$)' <<< "${basic}"; then
+                echo "${var}: ${file} must be a CA certificate (have basicConstraints CA:TRUE); pin a server certificate with IPXE_TRUST_PIN" >&2
+                return 1
+            fi
+        else
+            # A CA belongs in IPXE_TRUST_CA, where trusting what it issues is
+            # the stated intent; keep the two meanings separate.
+            if grep -qE '^[[:space:]]*CA:TRUE([[:space:],]|$)' <<< "${basic}"; then
+                echo "${var}: ${file} is a CA certificate (basicConstraints CA:TRUE); use IPXE_TRUST_CA for CA certificates" >&2
+                return 1
+            fi
+            # Only a certificate usable by a TLS server can be pinned.
+            eku="$(openssl x509 -in "${file}" -noout -ext extendedKeyUsage 2>/dev/null || true)"
+            if [ -n "${eku}" ] && ! grep -q 'TLS Web Server Authentication' <<< "${eku}"; then
+                echo "${var}: ${file} is not valid for TLS server authentication (extendedKeyUsage lacks serverAuth)" >&2
+                return 1
+            fi
+            # A pin cannot be renewed in place: catch an expired pin at build
+            # time instead of at boot time.
+            if ! openssl x509 -in "${file}" -noout -checkend 0 >/dev/null; then
+                echo "${var}: ${file} has expired" >&2
+                return 1
+            fi
+        fi
+        readlink -f "${file}"
+    }
+
+    if [ -n "${IPXE_TRUST_CA}${IPXE_TRUST_PIN}" ]; then
         # The iPXE build computes trust anchor fingerprints with openssl.
         apt install -y openssl
 
-        TRUST_CA_FILES=()
         IFS=',' read -r -a TRUST_CA_INPUT <<< "${IPXE_TRUST_CA}"
         for ca in "${TRUST_CA_INPUT[@]}"; do
-            if [ ! -f "${ca}" ]; then
-                echo "IPXE_TRUST_CA: file not found: ${ca}" >&2
-                exit 1
-            fi
-            # iPXE derives each TRUST fingerprint from the first certificate in
-            # a file, so additional certificates in a bundle would be silently
-            # ignored. Require one certificate per file instead.
-            count="$(grep -c -- '-----BEGIN CERTIFICATE-----' "${ca}" || true)"
-            if [ "${count}" != "1" ]; then
-                echo "IPXE_TRUST_CA: ${ca} must contain exactly one certificate (found ${count})" >&2
-                exit 1
-            fi
-            if ! openssl x509 -in "${ca}" -noout; then
-                echo "IPXE_TRUST_CA: ${ca} is not a valid PEM certificate" >&2
-                exit 1
-            fi
-            # iPXE trusts any configured fingerprint as a root without checking
-            # the CA constraint, so reject non-CA certificates such as server
-            # leaf certificates. keyCertSign is not required, since valid root
-            # CAs may omit the key usage extension.
-            if ! openssl x509 -in "${ca}" -noout -ext basicConstraints |
-                    grep -qE '^[[:space:]]*CA:TRUE([[:space:],]|$)'; then
-                echo "IPXE_TRUST_CA: ${ca} must be a CA certificate (have basicConstraints CA:TRUE)" >&2
-                exit 1
-            fi
-            TRUST_CA_FILES+=("$(readlink -f "${ca}")")
+            TRUST_CA_FILES+=("$(validate_trust_file IPXE_TRUST_CA "${ca}" ca)")
         done
-        TRUST_CA_LIST="$(IFS=','; echo "${TRUST_CA_FILES[*]}")"
-        echo "Embedding TLS trust anchor(s): ${TRUST_CA_LIST}"
+        IFS=',' read -r -a TRUST_PIN_INPUT <<< "${IPXE_TRUST_PIN}"
+        for pin in "${TRUST_PIN_INPUT[@]}"; do
+            TRUST_PIN_FILES+=("$(validate_trust_file IPXE_TRUST_PIN "${pin}" pin)")
+        done
+
+        TRUST_FILES=("${TRUST_CA_FILES[@]}" "${TRUST_PIN_FILES[@]}")
+
+        # The same certificate listed twice would hide a configuration error.
+        dup="$(for f in "${TRUST_FILES[@]}"; do
+                   openssl x509 -in "${f}" -noout -sha256 -fingerprint
+               done | sort | uniq -d)"
+        if [ -n "${dup}" ]; then
+            echo "The same certificate is listed more than once in IPXE_TRUST_CA/IPXE_TRUST_PIN: ${dup}" >&2
+            exit 1
+        fi
+
+        TRUST_LIST="$(IFS=','; echo "${TRUST_FILES[*]}")"
+        echo "Embedding TLS trust anchor(s): ${TRUST_LIST}"
+        if [ "${#TRUST_PIN_FILES[@]}" -gt 0 ]; then
+            echo "Pinned server certificate(s): $(IFS=','; echo "${TRUST_PIN_FILES[*]}")"
+        fi
     fi
 
     # Get iPXE source at the pinned version
@@ -75,7 +135,7 @@ if [ "$1" = "c" ]; then
     cp ../../config/init.ipxe .
 
     TRUST_ARGS=()
-    if [ -n "${TRUST_CA_LIST}" ]; then
+    if [ -n "${TRUST_LIST}" ]; then
         # Set the compiled-in ca.ipxe.org cross-certificate fallback to empty.
         # CROSSCERT is defined in config/crypto.h and is referenced
         # unconditionally by net/validator.c, so keep it defined. This only
@@ -95,8 +155,8 @@ if [ "$1" = "c" ]; then
         fi
 
         # CERT embeds the certificates; TRUST replaces the built-in iPXE root
-        # with these certificates as the only trusted roots.
-        TRUST_ARGS=(CERT="${TRUST_CA_LIST}" TRUST="${TRUST_CA_LIST}")
+        # with these certificates (CAs and pins) as the only trusted roots.
+        TRUST_ARGS=(CERT="${TRUST_LIST}" TRUST="${TRUST_LIST}")
     fi
 
     # Configure make
@@ -122,19 +182,19 @@ if [ "$1" = "c" ]; then
     EMBEDDED_MAKE CROSS_COMPILE="ccache aarch64-linux-gnu-" ARCH=arm64 bin-arm64-efi/snponly.efi
 
     # Verify the trust configuration took effect in the built binaries.
-    if [ -n "${TRUST_CA_LIST}" ]; then
+    if [ -n "${TRUST_LIST}" ]; then
         # SHA-256 fingerprint of the built-in iPXE root CA, from
         # src/crypto/rootcert.c. TRUST must have replaced it.
         IPXE_ROOT_FP="9faf717b7f8ca2f93c256c79f8ac5591895d66d1ff3bee6397a70d29c65eed1a"
         TRUST_FPS=()
-        for ca in "${TRUST_CA_FILES[@]}"; do
+        for ca in "${TRUST_FILES[@]}"; do
             TRUST_FPS+=("$(openssl x509 -in "${ca}" -noout -sha256 -fingerprint | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f')")
         done
 
         # Every target must have been built with the requested TRUST list.
         for dir in bin-i386-pcbios bin-i386-efi bin-x86_64-efi bin-x86_64-pcbios bin-arm32-efi bin-arm64-efi; do
-            if ! grep -qF "${TRUST_CA_LIST}" "${dir}/.trusted.list"; then
-                echo "${dir} was not built with TRUST=${TRUST_CA_LIST}" >&2
+            if ! grep -qF "${TRUST_LIST}" "${dir}/.trusted.list"; then
+                echo "${dir} was not built with TRUST=${TRUST_LIST}" >&2
                 exit 1
             fi
         done
@@ -158,7 +218,7 @@ if [ "$1" = "c" ]; then
                 exit 1
             fi
         done
-        echo "Verified trust anchors in all EFI targets: ${TRUST_CA_LIST}"
+        echo "Verified trust anchors in all EFI targets: ${TRUST_LIST}"
     fi
 
     # Stage into temporary directory
