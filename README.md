@@ -83,12 +83,58 @@ When `IPXE_TRUST_CA` is set, the build:
   CA certificate (`basicConstraints` `CA:TRUE`), or if the built EFI binaries
   do not contain the requested trust anchors.
 
-Server leaf certificates are rejected: iPXE treats any configured fingerprint
-as a root without checking the CA constraint, so only CA certificates are
-accepted as trust anchors.
+Server leaf certificates are rejected by `IPXE_TRUST_CA`: iPXE treats any
+configured fingerprint as a root without checking the CA constraint, so only CA
+certificates are accepted there. To trust one specific server certificate, pin
+it with `IPXE_TRUST_PIN` instead (see below).
 
-When `IPXE_TRUST_CA` is unset (the default), none of these steps run and the
-build is unchanged.
+When `IPXE_TRUST_CA` and `IPXE_TRUST_PIN` are both unset (the default), none of
+these steps run and the build is unchanged.
+
+### Pinning a server certificate
+
+Some boot servers have a certificate issued by a CA that must not be trusted
+for anything else, for example an enterprise CA that also issues certificates
+for other hosts, or a storage system whose HTTPS certificate comes from its
+own PKI. Embedding that CA would let iPXE accept **any** server certificate
+it issues, including one presented by a different host. `IPXE_TRUST_PIN`
+trusts only the exact certificate given:
+
+```shell
+# Pin the storage server's certificate, and trust the boot server's private CA
+$ cp /path/to/storage-server.crt /path/to/my-root-ca.crt .
+$ hydrun -o debian:bookworm \
+    -e "-e IPXE_TRUST_CA=my-root-ca.crt -e IPXE_TRUST_PIN=storage-server.crt" ./Hydrunfile c
+
+# Pins only
+$ hydrun -o debian:bookworm -e "-e IPXE_TRUST_PIN=server-a.crt,server-b.crt" ./Hydrunfile c
+```
+
+`IPXE_TRUST_PIN` is a comma-separated list of PEM files, each containing exactly
+one certificate. It can be used alone or together with `IPXE_TRUST_CA`; both
+lists are passed to make as `CERT=` and `TRUST=`, and everything listed for
+`IPXE_TRUST_CA` above (empty `CROSSCERT`, post-build fingerprint checks)
+applies to both. A pinned certificate:
+
+- must not be a CA certificate (`basicConstraints` `CA:TRUE` belongs in
+  `IPXE_TRUST_CA`);
+- must allow TLS server authentication when it has an `extendedKeyUsage`
+  extension;
+- must not be expired at build time;
+- must not be listed twice (in either variable).
+
+How iPXE treats a pin (`src/crypto/x509.c`, `src/net/tls.c`):
+
+- the certificate is accepted only when its SHA-256 fingerprint matches, so a
+  different certificate from the same CA is **not** trusted;
+- it cannot vouch for any other certificate: iPXE requires `CA:TRUE` on every
+  issuer;
+- its validity period and the server name (subjectAltName or commonName) are
+  still checked.
+
+A pin is tied to one certificate, so the binaries must be rebuilt whenever that
+server certificate is renewed or replaced; until then, iPXE rejects the new
+certificate.
 
 #### Tradeoffs
 
@@ -96,9 +142,10 @@ Opting in changes what the resulting binaries will trust:
 
 - **The built-in iPXE root CA is replaced, not extended.** iPXE uses its own
   root only when no `TRUST` list is given at build time (see
-  `src/crypto/rootcert.c`). Binaries built with `IPXE_TRUST_CA` trust only the
-  listed CAs, so they can no longer validate endpoints that rely on the iPXE
-  root and the cross-signed certificate flow, such as public HTTPS servers.
+  `src/crypto/rootcert.c`). Binaries built with `IPXE_TRUST_CA` or
+  `IPXE_TRUST_PIN` trust only the listed CAs and pinned certificates, so they
+  can no longer validate endpoints that rely on the iPXE root and the
+  cross-signed certificate flow, such as public HTTPS servers.
   There is no option to append to the iPXE root.
 - **The compiled-in cross-certificate fallback is empty.** By default, every
   server chain must be completed from the certificates the server presents
